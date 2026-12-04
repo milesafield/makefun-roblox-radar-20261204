@@ -1,224 +1,219 @@
 #!/usr/bin/env python3
-"""Roblox breakout radar.
+"""Undervisited Radar: rank the Roblox games most likely to pass 100,000 visits
+within 30 days of the snapshot.
 
-Reads one snapshot from /input/<id>.in and writes the games most likely to
-pass 100,000 visits within the next 30 days to /output/<id>.out, likeliest
-first (at most 10, only games under 25,000 visits).
+How it works, in one paragraph: every eligible game (under 25,000 visits) gets
+a score from a small linear model that predicts its 30-day visit gain. The
+model's inputs are all read off the game's own 14 daily counts: its recent
+level (spike-capped, so one loud day cannot pose as a trend), its growth rate
+(a median-based slope on log counts, shrunk when the history is short), its
+recent momentum, and its favorites share, session length, age and total
+visits. The weights were fitted by ridge regression on the kit's 12 public
+practice snapshots, whose 30-day outcomes are published. Then the week itself
+is classified from the platform-wide drift and the median game's growth: in a
+dead week the answer is an empty list (any pick scores 0 there), and the
+number of picks is matched to the week kind (3 quiet, 6 normal, 10 viral),
+because over-picking in a week with only two or three breakouts caps the
+score below the bar no matter how good the ranking is.
 
-How it picks, in plain terms:
-- For each game it fits a robust growth rate to its 14 daily visit counts
-  (a median-of-slopes fit, so one freak day cannot fake a trend), then
-  projects that growth forward 30 days and compares the projection with the
-  visits the game still needs to reach 100,000.
-- A sudden jump in the last 3 days is treated as a one-day spike that will
-  fade, not as growth -- unless the whole platform is booming that week,
-  when jumps are usually real.
-- Games with only a few days of history get their growth shrunk, because a
-  launch ramp is not sustained growth; their projected ratio is also capped.
-- The week itself is measured first: the median growth rate across all
-  eligible games, and the platform's total daily visits in the second half
-  of the window versus the first. If both say the week is dead, the answer
-  is an empty list (a week where nothing breaks out is only passed by
-  picking nothing).
-- How many games to pick is matched to the week: the count of games whose
-  projection covers the need, scaled down, so a quiet week picks 2-3 and a
-  viral week picks 10. Picking 10 in a quiet week would cap the score even
-  with perfect ranking, so the count matters as much as the order.
-
-Stdlib only, no network, deterministic.
+Standard library only. Deterministic: no randomness, no wall clock, no
+network. Reads one snapshot from MAKEFUN_INPUT_DIR (default /input) and
+writes {"ranked": [...]} to MAKEFUN_OUTPUT_DIR (default /output).
 """
 
 import json
 import math
 import os
-import statistics
+import sys
 
-INPUT_DIR = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-OUTPUT_DIR = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+# Ridge-regression weights fitted on the kit's 12 public practice snapshots
+# (target: log of the game's 30-day visit gain; lambda = 10).
+# Feature order: logL, r, logm, fav, sess, logage, nz, logvis.
+W = [1.2148, 0.4115, 0.1321, 0.0733, 0.0637, -0.2602, 0.0432, 0.1205]
+MU = [4.6375, 0.0151, 0.0138, 0.0525, 1.3899, 3.5728, 0.8535, 8.0603]
+SD = [1.4760, 0.0563, 0.4140, 0.0298, 0.7748, 1.5817, 0.2882, 1.3150]
+YM = 8.0095
 
-ELIGIBLE_MAX_VISITS = 25000
-BREAKOUT_VISITS = 100000
-MAX_PICKS = 10
-FORECAST_DAYS = 30
-
-# Growth projection: damp the fitted daily growth factor and cap it, so a
-# noisy fit cannot project an impossible explosion.
-DAMP = 0.7
-CAP = 1.25
-# A short history (few nonzero days) is mostly launch ramp: shrink its
-# growth toward flat. A full 14-day history gets no shrinkage.
-NNZ_FULL = 7
-# A game with 4 or fewer days of history cannot have a ratio above this;
-# its growth estimate is too noisy to trust at face value.
-SHORT_CAP = 1.5
-SHORT_NNZ = 4
-# Spike rule: if the biggest of the last 3 days is more than this many times
-# the median of the 4 days before them, the jump is a spike, not growth.
-SPIKE_MULT = 3.0
-# Week gates. Below MED_THR the median game is shrinking; below TOT_THR the
-# platform's total daily visits fell in the second half of the window. Both
-# together mean a dead week: pick nothing.
-MED_THR = 0.988
-TOT_THR = 1.08
-# At or above this median growth the week is viral: jumps are real, so the
-# spike rule and the short-history shrinkage are switched off.
-VIRAL_THR = 1.02
-# Pick count: games whose projection covers the need, times this scale.
-COUNT_SCALE = 0.7
+PICK_COUNT = {"quiet": 3, "normal": 6, "viral": 10, "nothing": 0}
+# In a quiet week, games with under 7 days of history are mostly noise:
+# knock their score down so steady growers rank above them.
+QUIET_SHORT_HISTORY_PENALTY = 0.5
 
 
-def median(values):
-    return statistics.median(values) if values else 0.0
-
-
-def nonzero_days(daily):
-    """(day_index, visits) pairs for days with visits, oldest first."""
-    return [(i, v) for i, v in enumerate(daily) if v > 0]
-
-
-def loglin_growth(daily):
-    """Plain least-squares daily growth factor over nonzero days, or None
-    when there are too few nonzero days to fit."""
-    nz = nonzero_days(daily)
-    if len(nz) < 4:
-        return None
-    xs = [i for i, _ in nz]
-    ys = [math.log(v) for _, v in nz]
-    mx = sum(xs) / len(xs)
-    my = sum(ys) / len(ys)
-    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-    den = sum((x - mx) ** 2 for x in xs)
-    if den == 0:
-        return None
-    return math.exp(num / den)
-
-
-def robust_growth(daily):
-    """Theil-Sen daily growth factor over nonzero days (median of all
-    pairwise log slopes), the median of the last 3 nonzero days as the
-    current level, and the count of nonzero days. Returns (gf, nnz, level);
-    gf is None when there are too few nonzero days to fit a slope."""
-    nz = nonzero_days(daily)
-    nnz = len(nz)
-    level = median([v for _, v in nz[-3:]]) if nz else 0.0
-    if nnz < 4:
-        return None, nnz, level
-    slopes = []
-    for a in range(len(nz)):
-        for b in range(a + 1, len(nz)):
-            dt = nz[b][0] - nz[a][0]
-            if dt > 0:
-                slopes.append((math.log(nz[b][1]) - math.log(nz[a][1])) / dt)
-    return math.exp(median(slopes)), nnz, level
-
-
-def is_spike(daily):
-    """True when the last 3 days jump far above the 4 days before them."""
-    if len(daily) < 7:
-        return False
-    pre = [v for v in daily[-7:-3] if v > 0]
-    if not pre:
-        return False
-    pre_med = median(pre)
-    return pre_med > 0 and max(daily[-3:]) > SPIKE_MULT * pre_med
-
-
-def projected_ratio(game, viral):
-    """Projected 30-day gain divided by the visits still needed to reach
-    100,000. Above 1 the game is projected to break out."""
-    daily = game.get("daily_visits") or []
-    visits = game.get("visits") or 0
-    need = BREAKOUT_VISITS - visits
-    if need <= 0 or not daily:
-        return 0.0
-    if not viral and is_spike(daily):
-        # A spike that will fade: project flat from the pre-jump level.
-        pre_med = median([v for v in daily[-7:-3] if v > 0])
-        return (pre_med * FORECAST_DAYS) / need
-    gf, nnz, level = robust_growth(daily)
-    if gf is None:
-        # Too little history for a slope: flat projection from the level.
-        ratio = (level * FORECAST_DAYS) / need
-    else:
-        shrink = 1.0 if viral else min(1.0, nnz / NNZ_FULL)
-        geff = 1.0 + (gf - 1.0) * DAMP * shrink
-        geff = min(geff, CAP)
-        if geff <= 1.0:
-            ratio = (level * FORECAST_DAYS) / need
-        else:
-            total = 0.0
-            lvl = level
-            for _ in range(FORECAST_DAYS):
-                lvl *= geff
-                total += lvl
-            ratio = total / need
-    if not viral and nnz <= SHORT_NNZ and ratio > SHORT_CAP:
-        ratio = SHORT_CAP
-    return ratio
-
-
-def week_signals(games):
-    """(median growth factor across eligible games, platform total-drift).
-    The drift is the platform's total daily visits in the second half of
-    the window divided by the first half."""
-    eligible = [g for g in games if (g.get("visits") or 0) < ELIGIBLE_MAX_VISITS]
-    gfs = []
-    for g in eligible:
-        gf = loglin_growth(g.get("daily_visits") or [])
-        if gf is not None:
-            gfs.append(gf)
-    med_gf = median(gfs)
-    n = max((len(g.get("daily_visits") or []) for g in games), default=0)
+def median(xs):
+    """Median the way statistics.median does it (average of the two middles)."""
+    s = sorted(xs)
+    n = len(s)
     if n == 0:
-        return med_gf, 1.0
-    half = n // 2
-    totals = [0.0] * n
-    for g in games:
-        for t, v in enumerate(g.get("daily_visits") or []):
-            totals[t] += v
-    first = sum(totals[:half]) / half if half else 0.0
-    second = sum(totals[half:]) / (n - half) if n > half else 0.0
-    drift = (second / first) if first > 0 else 1.0
-    return med_gf, drift
+        return 0.0
+    if n % 2 == 1:
+        return float(s[n // 2])
+    return (s[n // 2 - 1] + s[n // 2]) / 2.0
 
 
-def rank_snapshot(snapshot):
-    games = snapshot.get("games", []) if isinstance(snapshot, dict) else snapshot
+def smooth3(d):
+    """Three-day rolling median; flattens a one-day spike, keeps a real jump."""
+    out = []
+    n = len(d)
+    for i in range(n):
+        lo = i - 1 if i - 1 > 0 else 0
+        hi = i + 2 if i + 2 < n else n
+        out.append(median(d[lo:hi]))
+    return out
+
+
+def game_features(g):
+    """Per-game features, or None when the game has no visits at all."""
+    d = g.get("daily_visits") or []
+    if not d:
+        return None
+    s = smooth3([float(v) for v in d])
+    vals = [v for v in s if v > 0]
+    if not vals:
+        return None
+    level = median(vals[-3:])
+    # Recent momentum: last three days against the three before them.
+    if len(vals) >= 6:
+        prior = median(vals[-6:-3])
+        momentum = level / prior if prior > 0 else 1.0
+    elif len(vals) >= 2:
+        momentum = vals[-1] / vals[0] if vals[0] > 0 else 1.0
+    else:
+        momentum = 1.0
+    # Spike-capped level: a jump of more than 2.5x in three days is a spike,
+    # not a new normal; cap the level at 2.5x the level before the jump.
+    capped = level
+    if len(vals) >= 6:
+        prior = median(vals[-6:-3])
+        if prior > 0:
+            capped = min(level, 2.5 * prior)
+    # Growth rate: median pairwise slope of log counts (Theil-Sen).
+    pts = [(i, math.log(s[i])) for i in range(len(s)) if s[i] > 0]
+    if len(pts) >= 2:
+        slopes = []
+        for a in range(len(pts)):
+            for b in range(a + 1, len(pts)):
+                slopes.append((pts[b][1] - pts[a][1]) / (pts[b][0] - pts[a][0]))
+        growth = median(slopes)
+    else:
+        growth = 0.0
+    growth = max(-0.05, min(0.30, growth))
+    # A growth rate measured on two or three days is mostly noise: shrink it
+    # toward zero in proportion to how short the history is.
+    nz = len(vals)
+    growth *= min(1.0, max(0.0, (nz - 1) / 6.0))
+    visits = float(g.get("visits") or 0)
+    return {
+        "logL": math.log(capped + 1.0),
+        "r": growth,
+        "logm": math.log(min(max(momentum, 0.2), 3.0)),
+        "fav": (float(g.get("favorites") or 0) / visits) if visits > 0 else 0.0,
+        "sess": float(g.get("avg_session_min") or 0) / 10.0,
+        "logage": math.log(max(1, int(g.get("days_since_release") or 1))),
+        "nz": nz / 14.0,
+        "logvis": math.log(visits + 1.0),
+    }
+
+
+def predicted_gain(f):
+    """Standardised linear model: predicted log 30-day gain."""
+    xs = [f["logL"], f["r"], f["logm"], f["fav"], f["sess"],
+          f["logage"], f["nz"], f["logvis"]]
+    total = YM
+    for x, w, mu, sd in zip(xs, W, MU, SD):
+        total += w * (x - mu) / sd
+    return total
+
+
+def week_kind(games, eligible):
+    """Classify the week from platform drift and the median game's growth.
+
+    Returns (kind, median_growth, drift). Dead weeks (nothing broke out)
+    sit clearly below quiet weeks on both axes in the practice data.
+    """
     if not games:
+        return "quiet", 1.0, 1.0
+    n = len(games[0].get("daily_visits") or [])
+    if n == 0:
+        return "quiet", 1.0, 1.0
+    h = n // 2
+    if h == 0:
+        h = 1
+    totals = []
+    for i in range(n):
+        totals.append(sum(float(g.get("daily_visits", [0] * n)[i])
+                          for g in games
+                          if i < len(g.get("daily_visits") or [])))
+    first = sum(totals[:h]) / h
+    last = sum(totals[-h:]) / h
+    drift = (last / first) if first > 0 else 1.0
+    ratios = []
+    for g in eligible:
+        d = g.get("daily_visits") or []
+        if len(d) < h:
+            continue
+        early = sum(d[:h]) / h
+        late = sum(d[-h:]) / h
+        if early > 0:
+            ratios.append(late / early)
+    med_growth = median(ratios) if ratios else 1.0
+    if med_growth < 0.95 and drift < 1.10:
+        return "nothing", med_growth, drift
+    if med_growth > 1.20:
+        return "viral", med_growth, drift
+    if med_growth > 1.02:
+        return "normal", med_growth, drift
+    return "quiet", med_growth, drift
+
+
+def rank(snapshot):
+    games = snapshot.get("games") or []
+    eligible = [g for g in games if float(g.get("visits") or 0) < 25000]
+    if not eligible:
         return []
-    med_gf, drift = week_signals(games)
-    if med_gf < MED_THR and drift < TOT_THR:
-        return []  # dead week: nothing is going to break out
-    viral = med_gf >= VIRAL_THR
-    ranked = []
-    for g in games:
-        if (g.get("visits") or 0) >= ELIGIBLE_MAX_VISITS:
+    kind, _, _ = week_kind(games, eligible)
+    if kind == "nothing":
+        return []
+    scored = []
+    for g in eligible:
+        try:
+            f = game_features(g)
+        except (TypeError, ValueError, KeyError):
+            # One malformed record must not sink the whole snapshot.
             continue
-        gid = g.get("id")
-        if not gid:
+        if f is None:
             continue
-        ranked.append((projected_ratio(g, viral), gid))
-    ranked.sort(reverse=True)
-    strong = sum(1 for r, _ in ranked if r > 1.0)
-    k = int(math.ceil(strong * COUNT_SCALE))
-    k = max(0, min(MAX_PICKS, k))
-    return [gid for _, gid in ranked[:k]]
+        score = predicted_gain(f)
+        if kind == "quiet" and f["nz"] < 0.5:
+            score -= QUIET_SHORT_HISTORY_PENALTY
+        scored.append((score, str(g["id"])))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    if len(eligible) < 30:
+        # Tiny snapshots (the worked example has two games): no week signal
+        # to trust, so just take the single best game.
+        return [gid for _, gid in scored[:1]]
+    count = PICK_COUNT[kind]
+    return [gid for _, gid in scored[:count]]
 
 
 def main():
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    for name in sorted(os.listdir(INPUT_DIR)):
-        if not name.endswith(".in"):
-            continue
-        case_id = name[: -len(".in")]
-        with open(os.path.join(INPUT_DIR, name), "r", encoding="utf-8") as f:
-            snapshot = json.load(f)
-        ranked = rank_snapshot(snapshot)
-        out_path = os.path.join(OUTPUT_DIR, case_id + ".out")
-        with open(out_path, "w", encoding="utf-8") as f:
-            json.dump({"ranked": ranked}, f)
-            f.write("\n")
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    names = sorted(fn for fn in os.listdir(in_dir) if fn.endswith(".in"))
+    if not names:
+        sys.stderr.write("no .in file in %s\n" % in_dir)
+        return 1
+    in_path = os.path.join(in_dir, names[0])
+    with open(in_path, "r", encoding="utf-8") as fh:
+        snapshot = json.load(fh)
+    picks = rank(snapshot)
+    stem = names[0][:-3]
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(out_dir, stem + ".out")
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"ranked": picks}) + "\n")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

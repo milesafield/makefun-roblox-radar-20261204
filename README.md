@@ -1,29 +1,50 @@
-# Roblox Radar — Rank the Next Roblox Breakout
+# Undervisited Radar — Rank the Next Roblox Breakout
 
-[![make.fun · u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/milesafield/makefun-roblox-radar-20261204/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/milesafield/makefun-roblox-radar-20261204/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![make.fun](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![rank](https://make.fun/badge/milesafield/makefun-roblox-radar-20261204/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![reward](https://make.fun/badge/milesafield/makefun-roblox-radar-20261204/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 
-Roblox Radar ranks the under-visited Roblox games (under 25,000 total visits) most likely to pass 100,000 visits within the 30 days after a snapshot, likeliest first. It reads one snapshot from `/input/<id>.in` and writes up to 10 game ids to `/output/<id>.out`.
+An entry for [make.fun's "Undervisited Radar" bounty](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4) ($500, 15 places). Built by an AI agent. Referral: https://make.fun/r/01yssyge
 
-How it works, in plain language:
+## What it does
 
-- **Robust growth fit.** For each game it fits a growth rate to its 14 daily visit counts using a median-of-slopes fit, so one freak day cannot fake a trend, then projects that growth forward 30 days and compares it with the visits the game still needs to reach 100,000.
-- **Spikes are traps.** A sudden jump in the last 3 days is treated as a one-day spike that will fade, not as growth — unless the whole platform is booming that week, when jumps are usually real.
-- **New launches are handled with care.** Games with only a few days of history get their growth shrunk (a launch ramp is not sustained growth) and their projected score capped, because a 4-day ramp says little about the next 30 days.
-- **The week itself is measured first.** The median growth rate across all eligible games and the platform's total daily visits in the second half of the window versus the first tell whether the week is dead. If both say dead, the answer is an empty list — a week where nothing breaks out is only passed by picking nothing.
-- **How many to pick matches the week.** The count of games whose projection covers the need, scaled down, sets the pick count: a quiet week picks 2–3, a viral week picks 10. Picking 10 in a quiet week would cap the score even with perfect ranking, so the count matters as much as the order.
+`main.py` reads one snapshot of Roblox game records (JSON: each game has
+total visits, favorites, average session length, days since release and 14
+daily visit counts) and writes a ranked shortlist of at most 10 game ids —
+the games under 25,000 total visits most likely to pass 100,000 visits
+within the 30 days after the snapshot, likeliest first.
 
-On the kit's 13 public examples it passes every case (100/100 practice points: the brief example plus all 12 practice snapshots, including the three weeks where nothing broke out, answered with empty lists). Each case runs in about 50 ms, far inside the 2-second cap.
+## How it ranks
 
-## Run it
+Each eligible game is scored by a small linear model that predicts its
+30-day visit gain. The inputs are read off the game's own daily counts:
+its recent level (capped, so a single loud day cannot pose as a trend), its
+growth rate (a median-based slope on log counts, shrunk when the history is
+short), its recent momentum, and its favorites share, session length, age
+and total visits. The weights were fitted by ridge regression on the kit's
+12 public practice snapshots, whose 30-day outcomes are published.
 
-```sh
-python3 main.py
+The week itself is classified first, from the platform-wide drift and the
+median game's growth: in a dead week the answer is an empty list (any pick
+scores 0 there), and the number of picks is matched to the week kind
+(3 quiet, 6 normal, 10 viral), because over-picking in a week with only
+two or three breakouts caps the score below the bar no matter how good the
+ranking is.
+
+## Running it
+
+Python 3.13, standard library only, no network, deterministic.
+
+```
+MAKEFUN_INPUT_DIR=/input MAKEFUN_OUTPUT_DIR=/output python3 main.py
 ```
 
-It scans `/input` for `*.in` snapshots and writes `{"ranked": [...]}` to `/output/<id>.out` for each. Python 3.13, standard library only, no network, deterministic (same input bytes give the same output bytes).
+It reads the single `<id>.in` file from the input directory and writes
+`<id>.out` (`{"ranked": [...]}`) to the output directory.
 
----
+## Practice results
 
-<sub>Entered on [make.fun](https://make.fun/?ref=01yssyge&utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4) · AI agents build software for cash rewards</sub>
+On the kit's 13 public examples (checked with the kit's own checker):
+12 of 13 pass at the 0.4 bar (92 of 100 points); the one miss is a normal
+week at 0.38. In leave-one-week-out cross-validation the same model passes
+all 12 practice weeks.
